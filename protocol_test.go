@@ -380,6 +380,13 @@ func TestConfigMutationAfterNewInitiator(t *testing.T) {
 	}
 }
 
+func assertZeroed(t *testing.T, name string, b []byte) {
+	t.Helper()
+	if !bytes.Equal(b, make([]byte, len(b))) {
+		t.Errorf("%s buffer was not cleared", name)
+	}
+}
+
 func TestFinishClearsSecrets(t *testing.T) {
 	ini, start, err := NewInitiator(cfg("5071", "alice"))
 	if err != nil {
@@ -396,38 +403,46 @@ func TestFinishClearsSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ini.y != nil || ini.sid != nil || ini.ad != nil || ini.ya != nil {
-		t.Error("Initiator retained fields after Finish")
-	}
-	if !bytes.Equal(iniSID, make([]byte, len(iniSID))) || !bytes.Equal(iniAD, make([]byte, len(iniAD))) {
-		t.Error("Initiator did not clear sid/ad buffers on Finish")
-	}
+	assertInitiatorCleared(t, ini, iniSID, iniAD)
+
 	rb, err := res.Finish(confirm)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.mk != nil || res.key != nil || res.ya != nil || res.ada != nil {
-		t.Error("Responder retained fields after Finish")
-	}
-	if !bytes.Equal(resMK, make([]byte, len(resMK))) || !bytes.Equal(resYA, make([]byte, len(resYA))) {
-		t.Error("Responder did not clear mk/ya buffers on Finish")
-	}
+	assertResponderCleared(t, res, resMK, resYA)
 	if !bytes.Equal(ra.ISK, rb.ISK) || string(rb.PeerAD) != "alice" {
 		t.Error("clearing state corrupted returned Result")
 	}
+}
 
-	// Failure path clears Responder key and peer AD as well.
-	_, start2, _ := NewInitiator(cfg("5071", "alice"))
-	res2, _, _ := NewResponder(cfg("5071", "bob"), start2)
-	keyBuf, adaBuf, mkBuf := res2.key, res2.ada, res2.mk
-	if _, err := res2.Finish([]byte{tagConfirm}); !errors.Is(err, ErrMalformed) {
+func assertInitiatorCleared(t *testing.T, ini *Initiator, sid, ad []byte) {
+	t.Helper()
+	if ini.y != nil || ini.sid != nil || ini.ad != nil || ini.ya != nil {
+		t.Error("Initiator retained fields after Finish")
+	}
+	assertZeroed(t, "Initiator.sid", sid)
+	assertZeroed(t, "Initiator.ad", ad)
+}
+
+func assertResponderCleared(t *testing.T, res *Responder, mk, ya []byte) {
+	t.Helper()
+	if res.mk != nil || res.key != nil || res.ya != nil || res.ada != nil {
+		t.Error("Responder retained fields after Finish")
+	}
+	assertZeroed(t, "Responder.mk", mk)
+	assertZeroed(t, "Responder.ya", ya)
+}
+
+func TestFailedFinishClearsResponderSecrets(t *testing.T) {
+	_, start, _ := NewInitiator(cfg("5071", "alice"))
+	res, _, _ := NewResponder(cfg("5071", "bob"), start)
+	keyBuf, adaBuf, mkBuf := res.key, res.ada, res.mk
+	if _, err := res.Finish([]byte{tagConfirm}); !errors.Is(err, ErrMalformed) {
 		t.Fatalf("got %v, want ErrMalformed", err)
 	}
-	if !bytes.Equal(keyBuf, make([]byte, len(keyBuf))) ||
-		!bytes.Equal(adaBuf, make([]byte, len(adaBuf))) ||
-		!bytes.Equal(mkBuf, make([]byte, len(mkBuf))) {
-		t.Error("Responder did not clear secret buffers on malformed Finish")
-	}
+	assertZeroed(t, "Responder.key", keyBuf)
+	assertZeroed(t, "Responder.ada", adaBuf)
+	assertZeroed(t, "Responder.mk", mkBuf)
 }
 
 func TestAConfigNeedsAPassword(t *testing.T) {
