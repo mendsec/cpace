@@ -38,11 +38,13 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      # Both parsers read bytes from whoever is on the other end.
+      # All three parsers read bytes from whoever is on the other end.
       - name: Fuzz NewResponder
         run: go test -run '^$' -fuzz '^FuzzNewResponder$' -fuzztime 60s
       - name: Fuzz Initiator.Finish
         run: go test -run '^$' -fuzz '^FuzzInitiatorFinish$' -fuzztime 60s
+      - name: Fuzz Responder.Finish
+        run: go test -run '^$' -fuzz '^FuzzResponderFinish$' -fuzztime 60s
 
   coverage:
     name: Coverage
