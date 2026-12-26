@@ -71,16 +71,17 @@ const macSize = sha512.Size
 // refused.
 const maxField = 1 << 16
 
-// Initiator is the party that speaks first.
+// Initiator is the party that speaks first. It is not safe for concurrent use.
 type Initiator struct {
-	cfg  Config
-	y    *ristretto255.Scalar
-	ya   []byte
-	done bool
+	sid, ad []byte
+	y       *ristretto255.Scalar
+	ya      []byte
+	done    bool
 }
 
 // NewInitiator starts an exchange and returns the first message, for the
-// responder.
+// responder. PRS and CI are not retained after NewInitiator returns; SID and
+// AD are copied.
 func NewInitiator(cfg Config) (*Initiator, []byte, error) {
 	if err := checkConfig(cfg); err != nil {
 		return nil, nil, err
@@ -91,36 +92,46 @@ func NewInitiator(cfg Config) (*Initiator, []byte, error) {
 	}
 	ya := scalarMult(y, calculateGenerator(cfg.PRS, cfg.CI, cfg.SID))
 	msg := append([]byte{tagStart}, lvCat(ya, cfg.AD)...)
-	return &Initiator{cfg: cfg, y: y, ya: ya}, msg, nil
+	return &Initiator{sid: clone(cfg.SID), ad: clone(cfg.AD), y: y, ya: ya}, msg, nil
 }
 
 // Finish reads the responder's reply. If the responder proves it holds the
 // same password, Finish returns the last message, for the responder, and the
-// result; otherwise ErrAuthFailed, and nothing is to be sent. An Initiator
-// finishes once.
+// result; otherwise ErrAuthFailed, and nothing is to be sent. Any call to
+// Finish consumes the Initiator, even if it returns ErrMalformed.
 func (i *Initiator) Finish(reply []byte) ([]byte, Result, error) {
 	if i.done {
 		return nil, Result{}, ErrMalformed
 	}
 	i.done = true
+	defer i.clear()
 	f, ok := parse(reply, tagReply, 3)
 	if !ok || len(f[0]) != groupSizeBytes || len(f[2]) != macSize {
 		return nil, Result{}, ErrMalformed
 	}
 	yb, adb, tb := f[0], f[1], f[2]
-	key, err := isk(i.cfg.SID, scalarMultVfy(i.y, yb), i.ya, i.cfg.AD, yb, adb)
+	key, err := isk(i.sid, scalarMultVfy(i.y, yb), i.ya, i.ad, yb, adb)
 	if err != nil {
 		return nil, Result{}, ErrAuthFailed
 	}
-	mk := macKey(i.cfg.SID, key)
+	mk := macKey(i.sid, key)
+	defer clear(mk)
 	if !hmac.Equal(tb, tag(mk, yb, adb)) {
+		clear(key)
 		return nil, Result{}, ErrAuthFailed
 	}
-	confirm := append([]byte{tagConfirm}, lvCat(tag(mk, i.ya, i.cfg.AD))...)
+	confirm := append([]byte{tagConfirm}, lvCat(tag(mk, i.ya, i.ad))...)
 	return confirm, Result{ISK: key, PeerAD: clone(adb)}, nil
 }
 
-// Responder is the party that answers.
+func (i *Initiator) clear() {
+	clear(i.sid)
+	clear(i.ad)
+	clear(i.ya)
+	i.sid, i.ad, i.ya, i.y = nil, nil, nil, nil
+}
+
+// Responder is the party that answers. It is not safe for concurrent use.
 type Responder struct {
 	ya, ada []byte
 	mk, key []byte
@@ -155,12 +166,20 @@ func NewResponder(cfg Config, start []byte) (*Responder, []byte, error) {
 
 // Finish reads the initiator's confirmation. It returns the result if the
 // initiator proves it holds the same password, and ErrAuthFailed otherwise.
-// A Responder finishes once; a second call fails.
+// Any call to Finish consumes the Responder, even if it returns ErrMalformed.
 func (r *Responder) Finish(confirm []byte) (Result, error) {
 	if r.done {
 		return Result{}, ErrMalformed
 	}
 	r.done = true
+	authed := false
+	defer func() {
+		if !authed {
+			clear(r.key)
+			clear(r.ada)
+		}
+		r.clear()
+	}()
 	f, ok := parse(confirm, tagConfirm, 1)
 	if !ok || len(f[0]) != macSize {
 		return Result{}, ErrMalformed
@@ -168,7 +187,15 @@ func (r *Responder) Finish(confirm []byte) (Result, error) {
 	if !hmac.Equal(f[0], tag(r.mk, r.ya, r.ada)) {
 		return Result{}, ErrAuthFailed
 	}
-	return Result{ISK: r.key, PeerAD: r.ada}, nil
+	key, ada := r.key, r.ada
+	authed = true
+	return Result{ISK: key, PeerAD: ada}, nil
+}
+
+func (r *Responder) clear() {
+	clear(r.mk)
+	clear(r.ya)
+	r.mk, r.ya, r.key, r.ada = nil, nil, nil, nil
 }
 
 func checkConfig(cfg Config) error {
@@ -220,9 +247,12 @@ func parse(msg []byte, want byte, n int) ([][]byte, bool) {
 	return fields, len(fields) == n
 }
 
-// readLen reads a LEB128 length of at most maxField.
+// readLen reads a canonical LEB128 length of at most maxField.
 func readLen(b []byte) (n, used int, ok bool) {
 	for i := 0; i < len(b) && i < 3; i++ {
+		if i > 0 && b[i] == 0 {
+			return 0, 0, false
+		}
 		n |= int(b[i]&0x7f) << (7 * i)
 		if b[i]&0x80 == 0 {
 			return n, i + 1, n <= maxField

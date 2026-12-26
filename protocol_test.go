@@ -231,6 +231,218 @@ func TestMalformedMessagesAreRefused(t *testing.T) {
 	if _, _, err := ini.Finish([]byte{tagConfirm}); !errors.Is(err, ErrMalformed) {
 		t.Errorf("Finish(confirm) = %v, want ErrMalformed", err)
 	}
+
+	// Wrong tag, wrong MAC length, and trailing bytes for Initiator.Finish.
+	_, start, _ := NewInitiator(cfg("5071", "a"))
+	_, reply, _ := NewResponder(b, start)
+	for _, msg := range [][]byte{
+		nil,
+		start,
+		{tagReply},
+		append([]byte{tagReply}, lvCat(make([]byte, 32), []byte("b"), make([]byte, macSize-1))...),
+		append([]byte{tagReply}, lvCat(make([]byte, 32), []byte("b"), make([]byte, macSize+1))...),
+		append(append([]byte(nil), reply...), 0x00),
+	} {
+		i, _, _ := NewInitiator(cfg("5071", "a"))
+		if _, _, err := i.Finish(msg); !errors.Is(err, ErrMalformed) {
+			t.Errorf("Initiator.Finish(%x) = %v, want ErrMalformed", msg, err)
+		}
+	}
+
+	// Wrong tag, wrong MAC length, and trailing bytes for Responder.Finish.
+	for _, msg := range [][]byte{
+		nil,
+		start,
+		reply,
+		{tagConfirm},
+		append([]byte{tagConfirm}, lvCat(make([]byte, macSize-1))...),
+		append([]byte{tagConfirm}, lvCat(make([]byte, macSize+1))...),
+		append([]byte{tagConfirm}, lvCat(make([]byte, macSize), nil)...),
+		append(append([]byte{tagConfirm}, lvCat(make([]byte, macSize))...), 0x00),
+	} {
+		r, _, _ := NewResponder(b, start)
+		if _, err := r.Finish(msg); !errors.Is(err, ErrMalformed) {
+			t.Errorf("Responder.Finish(%x) = %v, want ErrMalformed", msg, err)
+		}
+	}
+
+	// Role-confused messages passed to NewResponder.
+	for _, msg := range [][]byte{reply, append([]byte{tagConfirm}, lvCat(make([]byte, macSize))...)} {
+		if _, _, err := NewResponder(b, msg); !errors.Is(err, ErrMalformed) {
+			t.Errorf("NewResponder(wrong role %x) = %v, want ErrMalformed", msg, err)
+		}
+	}
+}
+
+func TestOverlongLEB128IsRefused(t *testing.T) {
+	for _, enc := range [][]byte{
+		{0x80, 0x00},       // overlong 0
+		{0x81, 0x00},       // overlong 1
+		{0x80, 0x80, 0x00}, // 3-byte overlong 0
+		{0xa0, 0x00},       // overlong 32
+	} {
+		if _, _, ok := readLen(enc); ok {
+			t.Errorf("readLen(%x) accepted non-canonical LEB128", enc)
+		}
+	}
+
+	_, start, _ := NewInitiator(cfg("5071", "a"))
+	res, reply, _ := NewResponder(cfg("5071", "b"), start)
+	// Replace ADa length byte (after tagStart + 0x20 + 32-byte Ya) with overlong 0x81 0x00.
+	overlongStart := append(append([]byte(nil), start[:34]...), 0x81, 0x00, 'a')
+	if _, _, err := NewResponder(cfg("5071", "b"), overlongStart); !errors.Is(err, ErrMalformed) {
+		t.Errorf("NewResponder accepted overlong LEB128: %v", err)
+	}
+	// Replace ADb length byte (after tagReply + 0x20 + 32-byte Yb) with overlong 0x81 0x00.
+	overlongReply := append(append([]byte(nil), reply[:34]...), 0x81, 0x00)
+	overlongReply = append(overlongReply, reply[35:]...)
+	ini, _, _ := NewInitiator(cfg("5071", "a"))
+	if _, _, err := ini.Finish(overlongReply); !errors.Is(err, ErrMalformed) {
+		t.Errorf("Initiator.Finish accepted overlong LEB128: %v", err)
+	}
+	// Overlong length 64 (0xc0 0x00) on confirm tag.
+	overlongConfirm := append([]byte{tagConfirm, 0xc0, 0x00}, make([]byte, macSize)...)
+	if _, err := res.Finish(overlongConfirm); !errors.Is(err, ErrMalformed) {
+		t.Errorf("Responder.Finish accepted overlong LEB128: %v", err)
+	}
+}
+
+func TestNonCanonicalPointIsRefused(t *testing.T) {
+	bad := unhex(t, "2b3c6b8c4f3800e7aef6864025b4ed79bd599117e427c41bd47d93d654b4a51c")
+	start := append([]byte{tagStart}, lvCat(bad, []byte("a"))...)
+	if _, _, err := NewResponder(cfg("5071", "b"), start); !errors.Is(err, ErrAuthFailed) {
+		t.Errorf("NewResponder(non-canonical Ya) = %v, want ErrAuthFailed", err)
+	}
+	ini, _, _ := NewInitiator(cfg("5071", "a"))
+	reply := append([]byte{tagReply}, lvCat(bad, []byte("b"), make([]byte, macSize))...)
+	if _, _, err := ini.Finish(reply); !errors.Is(err, ErrAuthFailed) {
+		t.Errorf("Initiator.Finish(non-canonical Yb) = %v, want ErrAuthFailed", err)
+	}
+}
+
+func TestFieldLengthBoundaries(t *testing.T) {
+	for _, n := range []int{127, 128, maxField} {
+		ad := bytes.Repeat([]byte("a"), n)
+		a := Config{PRS: []byte("pw"), CI: []byte("ci"), SID: []byte("sid"), AD: ad}
+		b := Config{PRS: []byte("pw"), CI: []byte("ci"), SID: []byte("sid"), AD: []byte("b")}
+		_, rb, errA, errB := run(t, a, b)
+		if errA != nil || errB != nil {
+			t.Fatalf("AD len %d failed: %v, %v", n, errA, errB)
+		}
+		if !bytes.Equal(rb.PeerAD, ad) {
+			t.Errorf("AD len %d: PeerAD mismatch", n)
+		}
+	}
+
+	// PRS long enough to clamp zpad to 0 in generatorString.
+	longPRS := bytes.Repeat([]byte("p"), hashBlockSize)
+	a := Config{PRS: longPRS, CI: []byte("ci"), SID: []byte("sid"), AD: []byte("a")}
+	b := Config{PRS: clone(longPRS), CI: []byte("ci"), SID: []byte("sid"), AD: []byte("b")}
+	if _, _, errA, errB := run(t, a, b); errA != nil || errB != nil {
+		t.Fatalf("long PRS failed: %v, %v", errA, errB)
+	}
+	b.PRS[len(b.PRS)-1] ^= 1
+	if _, _, errA, _ := run(t, a, b); !errors.Is(errA, ErrAuthFailed) {
+		t.Errorf("different long PRS gave %v, want ErrAuthFailed", errA)
+	}
+}
+
+func TestConfigMutationAfterNewInitiator(t *testing.T) {
+	prs := []byte("5071")
+	ci := []byte("cpace test")
+	sid := []byte("0123456789abcdef")
+	ad := []byte("alice")
+
+	ini, start, err := NewInitiator(Config{PRS: prs, CI: ci, SID: sid, AD: ad})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Caller mutates every slice after starting.
+	prs[0] ^= 0xff
+	ci[0] ^= 0xff
+	sid[0] ^= 0xff
+	ad[0] ^= 0xff
+
+	res, reply, err := NewResponder(cfg("5071", "bob"), start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	confirm, ra, err := ini.Finish(reply)
+	if err != nil {
+		t.Fatalf("mutating caller Config broke Initiator.Finish: %v", err)
+	}
+	rb, err := res.Finish(confirm)
+	if err != nil {
+		t.Fatalf("mutating caller Config broke Responder.Finish: %v", err)
+	}
+	if !bytes.Equal(ra.ISK, rb.ISK) || string(rb.PeerAD) != "alice" {
+		t.Errorf("unexpected result: PeerAD=%q", rb.PeerAD)
+	}
+}
+
+func assertZeroed(t *testing.T, name string, b []byte) {
+	t.Helper()
+	if !bytes.Equal(b, make([]byte, len(b))) {
+		t.Errorf("%s buffer was not cleared", name)
+	}
+}
+
+func TestFinishClearsSecrets(t *testing.T) {
+	ini, start, err := NewInitiator(cfg("5071", "alice"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, reply, err := NewResponder(cfg("5071", "bob"), start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	iniSID, iniAD := ini.sid, ini.ad
+	resMK, resYA := res.mk, res.ya
+
+	confirm, ra, err := ini.Finish(reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertInitiatorCleared(t, ini, iniSID, iniAD)
+
+	rb, err := res.Finish(confirm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertResponderCleared(t, res, resMK, resYA)
+	if !bytes.Equal(ra.ISK, rb.ISK) || string(rb.PeerAD) != "alice" {
+		t.Error("clearing state corrupted returned Result")
+	}
+}
+
+func assertInitiatorCleared(t *testing.T, ini *Initiator, sid, ad []byte) {
+	t.Helper()
+	if ini.y != nil || ini.sid != nil || ini.ad != nil || ini.ya != nil {
+		t.Error("Initiator retained fields after Finish")
+	}
+	assertZeroed(t, "Initiator.sid", sid)
+	assertZeroed(t, "Initiator.ad", ad)
+}
+
+func assertResponderCleared(t *testing.T, res *Responder, mk, ya []byte) {
+	t.Helper()
+	if res.mk != nil || res.key != nil || res.ya != nil || res.ada != nil {
+		t.Error("Responder retained fields after Finish")
+	}
+	assertZeroed(t, "Responder.mk", mk)
+	assertZeroed(t, "Responder.ya", ya)
+}
+
+func TestFailedFinishClearsResponderSecrets(t *testing.T) {
+	_, start, _ := NewInitiator(cfg("5071", "alice"))
+	res, _, _ := NewResponder(cfg("5071", "bob"), start)
+	keyBuf, adaBuf, mkBuf := res.key, res.ada, res.mk
+	if _, err := res.Finish([]byte{tagConfirm}); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("got %v, want ErrMalformed", err)
+	}
+	assertZeroed(t, "Responder.key", keyBuf)
+	assertZeroed(t, "Responder.ada", adaBuf)
+	assertZeroed(t, "Responder.mk", mkBuf)
 }
 
 func TestAConfigNeedsAPassword(t *testing.T) {
@@ -262,6 +474,21 @@ func FuzzInitiatorFinish(f *testing.F) {
 		i, _, _ := NewInitiator(cfg("5071", "a"))
 		if _, _, err := i.Finish(msg); err == nil {
 			t.Fatal("a fuzzed reply authenticated")
+		}
+	})
+}
+
+func FuzzResponderFinish(f *testing.F) {
+	i, start, _ := NewInitiator(cfg("5071", "a"))
+	_, reply, _ := NewResponder(cfg("5071", "b"), start)
+	confirm, _, _ := i.Finish(reply)
+	f.Add(confirm)
+	f.Add([]byte{tagConfirm})
+	f.Fuzz(func(t *testing.T, msg []byte) {
+		_, s, _ := NewInitiator(cfg("5071", "a"))
+		r, _, _ := NewResponder(cfg("5071", "b"), s)
+		if _, err := r.Finish(msg); err == nil {
+			t.Fatal("a fuzzed confirmation authenticated")
 		}
 	})
 }
